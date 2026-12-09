@@ -1,0 +1,5 @@
+# Only needed for the Colab / local data generator (Databricks has its own runtime)
+faker
+pandas
+numpy
+pyarrow

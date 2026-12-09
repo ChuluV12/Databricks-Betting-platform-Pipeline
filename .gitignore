@@ -1,0 +1,10 @@
+# generated data
+betway_synth/
+betway_synth.zip
+*.parquet
+# python
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+# misc
+.DS_Store
