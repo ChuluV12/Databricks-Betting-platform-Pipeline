@@ -1,3 +1,4 @@
+[README.md](https://github.com/user-attachments/files/36082248/README.md)
 # Betting & Payments Lakehouse on Databricks
 
 An end-to-end data engineering project that builds a **medallion (Bronze → Silver → Gold) lakehouse** for an online sportsbook operating in **South Africa, Nigeria, Kenya and Ghana**. It runs entirely on **free tools**: Google Colab for data generation and Databricks Free Edition for the pipeline.
@@ -71,6 +72,24 @@ flowchart LR
 
 ---
 
+## Results from the full run
+
+Numbers from running the whole pipeline on the default dataset (50,000 players, about 2M bets, about 400k transactions):
+
+| Check | Result |
+|---|---|
+| Raw bets generated (including duplicates) | 2,040,000 |
+| Unique bets after deduplication | 2,000,000 (40,000 duplicates removed) |
+| Bets quarantined for failing validation | 29,817 (about 1.5% of unique bets) |
+| Clean bets in `silver_bets` | 1,970,183 |
+| Quarantine reasons | missing stake 19,842, non-positive stake 5,938, invalid odds 4,037 |
+| Platform-wide hold (GGR / turnover) | **6.95%**, matching the roughly 7% margin built into the odds |
+| Quality gates | all passed |
+
+The 6.95% hold is an end-to-end check: if deduplication, validation, currency conversion or the GGR logic were wrong, it would drift away from the margin used to generate the data.
+
+---
+
 ## Key engineering decisions
 
 **Incremental ingestion (Auto Loader).** New files are picked up automatically using checkpoints, so adding a new `ingest_date` folder and re-running processes only the new data.
@@ -87,7 +106,7 @@ flowchart LR
 
 **Correct GGR.** GGR is turnover minus payouts on settled bets (won and lost). Void bets are excluded.
 
-**Quality gates.** The notebook ends with assertions (no duplicate bet IDs, no invalid stakes in Silver, one current SCD2 row per player, platform-wide hold near the expected ~7% margin). If any fails, the Job fails.
+**Quality gates.** The notebook ends with assertions (no duplicate bet IDs, no invalid stakes in Silver, one current SCD2 row per player, platform-wide hold near the expected ~7% margin). If any fails, the Job fails. The hold check is applied platform-wide on purpose: my first version checked every day/country/sport group, and small groups (for example Ghana rugby on a single day, about 100 bets) swing between roughly -80% and +70% purely by chance, so it raised false alarms.
 
 ---
 
@@ -97,9 +116,20 @@ For players with at least 50 settled bets, the pipeline compares the average sta
 
 Because the data is synthetic, the rule can be evaluated against the hidden ground truth. The notebook prints precision and recall for each run.
 
-> **Results (full run, 50k players):** precision = _add yours_, recall = _add yours_. (In a small 3,000-player test it was about 82% precision and 89% recall.)
+**Results on the full run (50,000 players, 750 hidden loss-chasers):**
 
-This is a rules-based baseline. A production system would combine more signals (deposit velocity, session length, time of day, self-exclusion history).
+| Metric | Result |
+|---|---|
+| Players eligible for the rule (50+ settled bets) | 5,582 |
+| Players flagged | 356 |
+| True loss-chasers among the flagged | 294 |
+| **Precision** | **83%** (294 of 356 alerts were real) |
+| **Recall, all hidden chasers** | **39%** (294 of 750) |
+| **Recall, chasers the rule could assess** | **52%** (294 of 569 with 50+ bets) |
+
+How to read this: when the rule raises an alert it is usually right, but it misses many chasers. Most of the missed ones simply have fewer than 50 settled bets, so there is not enough history for a first-10 vs last-10 comparison. That is a real trade-off in responsible gambling: a high-precision rule avoids wrongly flagging customers but catches people late.
+
+This is a rules-based baseline. A production system would combine more signals (deposit velocity, session length, time of day, self-exclusion history) and use a rolling window so that newer players can be assessed earlier.
 
 ---
 
@@ -127,7 +157,7 @@ Download the resulting `betway_synth.zip`. Use the environment variables `N_PLAY
 4. Run the remaining cells top to bottom.
 
 **3. Automate and visualise**
-- Workflows → Create job → add the notebook as a task → schedule it daily.
+- Jobs & Pipelines → Create job → add the notebook as a task → schedule it daily.
 - Build an AI/BI dashboard on the Gold tables.
 
 **Simulate a new day:** add a new `ingest_date=YYYY-MM-DD` folder under `landing/bets` and re-run. Only the new files are processed.
@@ -155,10 +185,24 @@ Download the resulting `betway_synth.zip`. Use the environment variables `N_PLAY
 
 ## Dashboard
 
-_Add screenshots to `docs/` and link them here, for example:_
+An AI/BI dashboard sits on top of the Gold tables, built from:
 
-```markdown
-![GGR by country](docs/ggr_by_country.png)
+| View | Source table | What it shows |
+|---|---|---|
+| GGR over time, by country | `gold_daily_ggr` | Revenue trend and which markets drive it |
+| Turnover by sport | `gold_daily_ggr` | Where betting volume is concentrated |
+| Player tiers | `gold_player_value` | Split of VIP, Regular and Casual players |
+| Retention cohorts | `gold_retention_cohorts` | How many players from each signup week are still betting |
+| Responsible-gambling alerts | `gold_rg_alerts` | Players flagged for escalating stakes |
+
+Every table can also be queried directly in the Databricks SQL editor, for example:
+
+```sql
+SELECT country, ROUND(SUM(ggr_zar), 0) AS ggr_zar,
+       ROUND(100 * SUM(ggr_zar) / SUM(turnover_zar), 2) AS hold_pct
+FROM workspace.betting.gold_daily_ggr
+GROUP BY country
+ORDER BY ggr_zar DESC;
 ```
 
 ---
@@ -176,4 +220,8 @@ _Add screenshots to `docs/` and link them here, for example:_
 
 ## What I learned
 
-_Add 3 to 5 sentences in your own words: what was hardest, what you would change at 100x the data volume, and what you'd do differently next time._
+- **Quality gates need statistical thinking.** My first hold-percentage check failed on a healthy pipeline because small groups are naturally noisy. Looking at the failing rows showed the data was fine and the rule was wrong, so I moved the check to platform level, where it lands at 6.95% against a 7% target.
+- **Precision and recall tell different stories.** The responsible-gambling rule is 83% precise but only finds 39% of loss-chasers, mostly because many have too little history. Having hidden ground truth made that visible, and it shows why a single "accuracy" number would have hidden the problem.
+- **Idempotency matters more than speed.** Using Auto Loader checkpoints and MERGE means I can re-run the whole pipeline safely, which is what makes scheduling it as a Job reasonable.
+- **At 100x the data**, I would replace the single-partition window used for player tiers (Spark warns about it) with approximate percentiles, add liquid clustering on `silver_bets`, and move Silver and Gold to Lakeflow Declarative Pipelines with `expect` rules instead of hand-written quarantine logic.
+- **Next time**, I would add a rolling-window responsible-gambling rule so newer players can be assessed sooner, and unit tests for the validation rules.
